@@ -386,6 +386,49 @@ regTool(
   }
 );
 
+type FirefoxProxy = { type: "http" | "https" | "socks"; host: string; port: number; bypass: string[] };
+
+regTool(
+  "browser_set_proxy",
+  "Switch the running browser's proxy for new network requests without closing tabs. " +
+  "Affects all tabs and MCP clients sharing this browser, not http_request. Pass null to restore the normal Firefox proxy settings.",
+  { proxy: z.string().nullable().describe("HTTP, HTTPS, or SOCKS5 proxy URL without credentials, or null to reset") },
+  async ({ proxy }) => {
+    const context = S.browserContext;
+    if (!context) throw new Error("Browser not running. Call browser_launch first.");
+    // Juggler bypass entries are host suffixes. The empty suffix matches every
+    // host, handing requests back to Firefox's normal proxy settings.
+    let settings: FirefoxProxy = { type: "http", host: "127.0.0.1", port: 1, bypass: [""] };
+    if (proxy !== null) {
+      const url = URL.canParse(proxy) ? new URL(proxy) : undefined;
+      if (!url || !url.hostname || url.username || url.password || url.search || url.hash ||
+          (url.pathname !== "" && url.pathname !== "/")) {
+        throw new Error("Expected a proxy URL containing only a scheme, host, and optional port.");
+      }
+      switch (url.protocol) {
+        case "http:": settings = { type: "http", host: url.hostname, port: Number(url.port || 80), bypass: [] }; break;
+        case "https:": settings = { type: "https", host: url.hostname, port: Number(url.port || 443), bypass: [] }; break;
+        case "socks5:": settings = { type: "socks", host: url.hostname, port: Number(url.port || 1080), bypass: [] }; break;
+        default: throw new Error("Proxy scheme must be http, https, or socks5.");
+      }
+      if (settings.port < 1) throw new Error("Proxy port must be between 1 and 65535.");
+    }
+    // Playwright's in-process Firefox context owns the already-open Juggler
+    // session; there is no public Playwright setter for a running browser.
+    const local = context as unknown as {
+      _connection?: { toImpl?: (context: BrowserContext) => {
+        _browser?: { session?: { send(method: "Browser.setBrowserProxy", settings: FirefoxProxy): Promise<void> } };
+      } };
+    };
+    const session = local._connection?.toImpl?.(context)?._browser?.session;
+    if (!session) throw new Error("This Playwright runtime does not expose a live Firefox proxy session.");
+    await session.send("Browser.setBrowserProxy", settings);
+    return { content: [{ type: "text", text: proxy === null
+      ? "Live proxy override removed. New browser requests use Firefox's normal proxy settings."
+      : "Live proxy override set for new browser requests. Existing connections are not moved." }] };
+  }
+);
+
 regTool(
   "browser_close",
   "Close the browser. The persistent profile (~/.camoufox-mcp/profile) is kept; a fresh_profile temp " +
