@@ -81,7 +81,16 @@ and an unresolved solve 502 with `status:"error"` and no `solution`.
 
 Connect a Streamable HTTP client to `/mcp` using the same bearer key. Initialize
 first, then retain the returned `Mcp-Session-Id`; DELETE ends the session.
-Each HTTP MCP session gets its own Bun IPC worker and browser profile.
+By default, each HTTP MCP session gets its own Bun IPC worker and temporary
+browser profile. With `MCP_CAMOUFOX_DESKTOP_HOME` set to an absolute, private,
+persistent directory, all MCP connections instead share one headed browser
+that opens at service startup. Disconnecting or deleting an MCP session does
+not close it. The Firefox profile stays on disk across service restarts and
+desktop mode ignores headless and fresh-profile launch options. Only enable
+this for a single trust domain: all authorized MCP clients share tabs, site
+logins, and input with anyone using the desktop. REST workers still have
+separate temporary profiles.
+
 The existing tools remain available. New tool:
 
 ```json
@@ -108,7 +117,7 @@ No solver can guarantee success for every challenge.
 The gateway allows eight workers and sixteen pending calls. Browser operations
 are serialized across workers to prevent competing native mouse/focus input.
 Queue waits over 30 seconds are rejected when dequeued. Idle sessions expire
-after fifteen minutes. There is no persistent remote profile store.
+after fifteen minutes. The shared desktop browser, when enabled, is not subject to that idle timeout.
 
 ## Verification
 

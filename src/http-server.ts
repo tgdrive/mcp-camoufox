@@ -6,7 +6,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } fr
 import { createHash, timingSafeEqual, randomUUID } from "node:crypto";
 import { mkdtemp, rm, mkdir, symlink, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { PKG_VERSION } from "./helpers.js";
 import { scrubErrorText } from "./redact.js";
@@ -39,42 +39,65 @@ export async function startHttp() {
   const digest = (s: string) => createHash("sha256").update(s).digest();
   const expected = digest(`Bearer ${token}`);
   const origins = new Set((process.env.MCP_CAMOUFOX_ALLOWED_ORIGINS || "").split(",").filter(Boolean));
+  const desktopHome = process.env.MCP_CAMOUFOX_DESKTOP_HOME;
+  if (desktopHome && !isAbsolute(desktopHome)) throw new Error("MCP_CAMOUFOX_DESKTOP_HOME must be absolute");
   type Worker = {
-    client: BrowserWorker; home: string;
+    client: BrowserWorker; home: string; persistent: boolean;
     touched: number; busy: number; closed: boolean;
     getter?: SessionGet;
-    server?: Server; http?: WebStandardStreamableHTTPServerTransport;
   };
-  const rest = new Map<string, Worker>(), mcp = new Map<string, Worker>();
+  type McpSession = {
+    worker: Worker; server: Server; transport: WebStandardStreamableHTTPServerTransport;
+    touched: number; busy: number;
+  };
+  const rest = new Map<string, Worker>(), mcp = new Map<string, McpSession>();
   const workers = new Set<Worker>();
   let tail: Promise<unknown> = Promise.resolve(), queued = 0, creating = 0, stopping = false;
+  async function closeSession(id: string) {
+    const session = mcp.get(id);
+    if (!session) return;
+    mcp.delete(id);
+    await session.server.close().catch(() => {});
+    if (!session.worker.persistent) await close(session.worker);
+  }
   async function close(worker: Worker) {
     if (worker.closed) return;
     worker.closed = true;
-    for (const map of [rest, mcp]) for (const [id, value] of map) if (value === worker) map.delete(id);
+    for (const [id, value] of rest) if (value === worker) rest.delete(id);
+    for (const [id, session] of mcp) if (session.worker === worker) await closeSession(id);
     await worker.client.close().catch(() => {});
-    await worker.server?.close().catch(() => {});
-    const profiles = await readdir(join(worker.home, ".camoufox-mcp")).catch(() => []);
-    if (!profiles.some(profile => processesOnProfile(join(worker.home, ".camoufox-mcp", profile)).length))
-      await rm(worker.home, { recursive: true, force: true });
-    else console.error("[http] Preserving temporary profile: browser process still running");
+    if (!worker.persistent) {
+      const profiles = await readdir(join(worker.home, ".camoufox-mcp")).catch(() => []);
+      if (!profiles.some(profile => processesOnProfile(join(worker.home, ".camoufox-mcp", profile)).length))
+        await rm(worker.home, { recursive: true, force: true });
+      else console.error("[http] Preserving temporary profile: browser process still running");
+    }
     workers.delete(worker);
   }
-  async function createWorker() {
+  async function createWorker(persistentHome?: string) {
     if (stopping || workers.size + creating >= 8) throw new Error("Session capacity reached");
     creating++;
     let home: string | undefined;
     try {
-      home = await mkdtemp(join(tmpdir(), "mcp-camoufox-session-"));
-      await mkdir(join(home, ".cache"));
+      home = persistentHome ?? await mkdtemp(join(tmpdir(), "mcp-camoufox-session-"));
+      await mkdir(join(home, ".cache"), { recursive: true, mode: 0o700 });
       const install = await camoufoxInstall();
-      await symlink(process.env.CAMOUFOX_INSTALL_DIR || install.dir, join(home, ".cache", "camoufox"));
+      try {
+        await symlink(process.env.CAMOUFOX_INSTALL_DIR || install.dir, join(home, ".cache", "camoufox"));
+      } catch (error) {
+        if (!persistentHome || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
     } catch (error) {
-      if (home) await rm(home, { recursive: true, force: true });
+      if (home && !persistentHome) await rm(home, { recursive: true, force: true });
       throw error;
     } finally { creating--; }
-    const client = new BrowserWorker({ ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined && entry[0] !== "MCP_CAMOUFOX_API_KEY")), HOME: home });
-    const worker: Worker = { client, home, touched: Date.now(), busy: 0, closed: false };
+    const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
+      entry[1] !== undefined && !["MCP_CAMOUFOX_API_KEY", "MCP_CAMOUFOX_DESKTOP_HOME"].includes(entry[0])));
+    const client = new BrowserWorker({
+      ...env, HOME: home, XDG_CACHE_HOME: join(home, ".cache"),
+      ...(persistentHome ? { MCP_CAMOUFOX_DESKTOP_HOME: persistentHome } : {}),
+    });
+    const worker: Worker = { client, home, persistent: !!persistentHome, touched: Date.now(), busy: 0, closed: false };
     workers.add(worker);
     try { await worker.client.connect(); }
     catch (error) { await close(worker); throw error; }
@@ -90,12 +113,16 @@ export async function startHttp() {
       signal?.throwIfAborted();
       if (Date.now() - enqueued > 30000) throw new Error("Queue wait exceeded 30 seconds");
       try {
-        const result = await worker.client.callTool({ name, arguments: args }, { timeout: 200000, signal });
-        if (result.isError && JSON.stringify(result.content).includes("so it was abandoned")) await close(worker);
+        // A disconnected MCP client must not cancel an in-flight desktop operation
+        // and let the next queued operation run beside it.
+        const result = await worker.client.callTool({ name, arguments: args }, {
+          timeout: 200000, signal: worker.persistent ? undefined : signal,
+        });
+        if (!worker.persistent && result.isError && JSON.stringify(result.content).includes("so it was abandoned")) await close(worker);
         return result;
       } catch (error) {
         // Admission failures are not worker failures: never tear down other calls.
-        if (!/Worker is busy|Fetch capacity reached/.test(String(error))) await close(worker);
+        if (!worker.persistent && !/Worker is busy|Fetch capacity reached/.test(String(error))) await close(worker);
         throw error;
       }
     };
@@ -103,6 +130,16 @@ export async function startHttp() {
     if (!CONCURRENT_SAFE.has(name)) tail = work.catch(() => {});
     try { return await work; }
     finally { queued--; worker.busy--; worker.touched = Date.now(); }
+  }
+  const desktop = desktopHome ? await createWorker(desktopHome) : undefined;
+  if (desktop) {
+    try {
+      const launch = await call(desktop, "browser_launch", {});
+      if (launch.isError) throw new Error(JSON.stringify(launch.content));
+    } catch (error) {
+      await close(desktop);
+      throw error;
+    }
   }
   const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
   const listener = Bun.serve({
@@ -187,28 +224,41 @@ export async function startHttp() {
         }
         if (path === "/mcp") {
           const id = request.headers.get("mcp-session-id");
-          let worker = id ? mcp.get(id) : undefined;
-          if (!worker) {
+          let session = id ? mcp.get(id) : undefined;
+          if (!session) {
             if (id) return json({ error: "Unknown session" }, 404);
             if (request.method !== "POST") return json({ error: "Initialize a session first" }, 400);
             const body = await request.clone().json();
             if (!isInitializeRequest(body)) return json({ error: "Initialize a session first" }, 400);
-            worker = await createWorker();
-            const current = worker;
+            const worker = desktop ?? await createWorker();
             const server = new Server({ name: "camoufox-browser", version: PKG_VERSION }, { capabilities: { tools: {} } });
-            server.setRequestHandler(ListToolsRequestSchema, () => current.client.listTools());
-            server.setRequestHandler(CallToolRequestSchema, (req, extra) => call(current, req.params.name, req.params.arguments || {}, extra.signal) as any);
+            server.setRequestHandler(ListToolsRequestSchema, () => worker.client.listTools());
+            server.setRequestHandler(CallToolRequestSchema, (req, extra) =>
+              call(worker, req.params.name, req.params.arguments || {}, extra.signal));
             const transport = new WebStandardStreamableHTTPServerTransport({
               sessionIdGenerator: randomUUID, enableJsonResponse: true,
-              onsessioninitialized: session => { mcp.set(session, current); },
-              onsessionclosed: () => { void close(current); },
+              onsessioninitialized: sessionId => { mcp.set(sessionId, current); },
+              onsessionclosed: sessionId => { void closeSession(sessionId); },
             });
-            current.server = server; current.http = transport;
+            const current: McpSession = { worker, server, transport, touched: Date.now(), busy: 0 };
             try { await server.connect(transport); }
-            catch (error) { await close(current); throw error; }
+            catch (error) {
+              await server.close().catch(() => {});
+              if (!worker.persistent) await close(worker);
+              throw error;
+            }
+            session = current;
           }
-          worker.touched = Date.now();
-          return await worker.http!.handleRequest(request);
+          session.busy++;
+          try { return await session.transport.handleRequest(request); }
+          finally {
+            session.busy--;
+            session.touched = Date.now();
+            if (!id && !session.transport.sessionId) {
+              await session.server.close().catch(() => {});
+              if (!session.worker.persistent) await close(session.worker);
+            }
+          }
         }
         return json({ error: "Not found" }, 404);
       } catch (error) {
@@ -218,16 +268,23 @@ export async function startHttp() {
     },
   });
   const sweep = setInterval(() => {
-    for (const worker of workers) if (!worker.busy && Date.now() - worker.touched > 15 * 60 * 1000) void close(worker);
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const [id, session] of mcp)
+      if (!session.busy && session.touched < cutoff) void closeSession(id);
+    for (const worker of rest.values())
+      if (!worker.busy && worker.touched < cutoff) void close(worker);
   }, 60000);
   sweep.unref();
-  const shutdown = async () => {
-    stopping = true; clearInterval(sweep);
+  async function shutdown(code: number) {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(sweep);
     await listener.stop(true);
     await Promise.allSettled([...workers].map(close));
-  };
-  // Worker signal handlers are not installed in HTTP mode.
-  process.once("SIGTERM", () => { void shutdown().finally(() => process.exit(0)); });
-  process.once("SIGINT", () => { void shutdown().finally(() => process.exit(0)); });
+    process.exit(code);
+  }
+  process.once("SIGTERM", () => { void shutdown(0); });
+  process.once("SIGINT", () => { void shutdown(0); });
+  if (desktop) void desktop.client.process.exited.then(() => shutdown(1));
   console.error(`[mcp-camoufox] Authenticated REST /v1 and MCP /mcp listening on ${listener.hostname}:${listener.port}`);
 }

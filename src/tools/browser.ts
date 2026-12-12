@@ -119,6 +119,11 @@ regTool(
     ublock: z.boolean().default(true).describe("Load the bundled uBlock Origin. false saves ~350 MB, and pages load their ads and trackers."),
   },
   async ({ url, headless, humanize, geoip, locale, width, height, fresh_profile, no_viewport: noViewportArg, os, ublock }) => {
+    const desktop = !!process.env.MCP_CAMOUFOX_DESKTOP_HOME;
+    if (desktop) {
+      headless = false;
+      fresh_profile = false;
+    }
     // A headed window is something a person resizes, and a fixed viewport then left empty
     // space instead of reflowing. Headless has no window to follow.
     const no_viewport = noViewportArg ?? !headless;
@@ -238,6 +243,7 @@ regTool(
           // Firefox lacks and which broke half of bot.sannysoft.com's own checks.
           "permissions.default.desktop-notification": 2,
           "browser.translations.automaticallyPopup": false,
+          ...(desktop ? { "browser.startup.page": 3 } : {}),
           // camoufox.cfg sets this to 0, which turns history off: goBack answers null
           // and history.back() does nothing, even over a pushState entry. 50 is stock
           // Firefox's own value.
