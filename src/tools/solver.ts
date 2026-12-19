@@ -37,46 +37,54 @@ regTool("solve", "Navigate, wait for challenges, and return final URL, HTML, bro
     await page.bringToFront();
     await gotoReady(page, url, "domcontentloaded", Math.min(30000, maxTimeout));
     while (Date.now() < deadline) {
-      const state = await page.evaluate(() => ({
-        challenge: /just a moment|checking your browser|attention required|security verification/i.test(document.title) ||
-          !!document.querySelector("#challenge-running, #challenge-stage"),
-        token: !!(document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null)?.value,
-      }));
-      let widget: any = null;
       try {
-        const coords = await invoke("turnstile_coords", { wait_render_ms: 0 });
-        widget = JSON.parse(coords.content[0].text);
-      } catch { /* Missing widget does not mean a challenge has passed. */ }
-      if (!state.challenge && (!widget || state.token) && status < 400) {
-        clearSince ||= Date.now();
-        if (Date.now() - clearSince >= 1000) {
-          const cookies = await page.context().cookies(page.url());
-          const result = {
-            url: page.url(), status, headers: reveal_values ? headers : maskHeaders(headers),
-            response: reveal_values ? await page.content() : maskBody(await page.content()),
-            cookies: cookies.map(cookie => ({ ...cookie, value: reveal_values ? cookie.value : "••• masked" })),
-            userAgent: await page.evaluate(() => navigator.userAgent),
-          };
-          return { content: [{ type: "text", text: JSON.stringify(result) }] };
+        const state = await page.evaluate(() => ({
+          challenge: /just a moment|checking your browser|attention required|security verification/i.test(document.title) ||
+            !!document.querySelector("#challenge-running, #challenge-stage"),
+          token: !!(document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null)?.value,
+        }));
+        let widget: any = null;
+        try {
+          const coords = await invoke("turnstile_coords", { wait_render_ms: 0 });
+          widget = JSON.parse(coords.content[0].text);
+        } catch { /* Missing widget does not mean a challenge has passed. */ }
+        if (!state.challenge && (!widget || state.token) && status < 400) {
+          clearSince ||= Date.now();
+          if (Date.now() - clearSince >= 1000) {
+            const cookies = await page.context().cookies(page.url());
+            const result = {
+              url: page.url(), status, headers: reveal_values ? headers : maskHeaders(headers),
+              response: reveal_values ? await page.content() : maskBody(await page.content()),
+              cookies: cookies.map(cookie => ({ ...cookie, value: reveal_values ? cookie.value : "••• masked" })),
+              userAgent: await page.evaluate(() => navigator.userAgent),
+            };
+            return { content: [{ type: "text", text: JSON.stringify(result) }] };
+          }
+        } else clearSince = 0;
+        if (widget && clicks < 3 && Date.now() - lastClick > 8000) {
+          const innerH = await page.evaluate(() => innerHeight);
+          const origin = await nativeViewport(S.activeProfileDir || PROFILE_DIR, innerH);
+          const box = { left: origin.left + widget.x - 30, top: origin.top + widget.y - Math.floor(widget.height / 2), width: widget.width, height: widget.height };
+          // Separate frame inspection from native capture/input; do not screenshot
+          // through Playwright or assume an estimated checkbox position is ready.
+          await new Promise(resolve => setTimeout(resolve, 300));
+          const { captureNative } = await import("../native-screen.js");
+          const pixels = captureNative(box);
+          const checkbox = visibleCheckbox(pixels, { left: 0, top: 0, width: pixels.width, height: pixels.height });
+          if (checkbox) {
+            const clicked = await osClickViewport(S.activeProfileDir || PROFILE_DIR,
+              box.left + checkbox.x - origin.left, box.top + checkbox.y - origin.top, innerH);
+            if (!clicked.ok) throw new Error(clicked.detail);
+            clicks++;
+            lastClick = Date.now();
+          }
         }
-      } else clearSince = 0;
-      if (widget && clicks < 3 && Date.now() - lastClick > 8000) {
-        const innerH = await page.evaluate(() => innerHeight);
-        const origin = await nativeViewport(S.activeProfileDir || PROFILE_DIR, innerH);
-        const box = { left: origin.left + widget.x - 30, top: origin.top + widget.y - Math.floor(widget.height / 2), width: widget.width, height: widget.height };
-        // Separate frame inspection from native capture/input; do not screenshot
-        // through Playwright or assume an estimated checkbox position is ready.
-        await new Promise(resolve => setTimeout(resolve, 300));
-        const { captureNative } = await import("../native-screen.js");
-        const pixels = captureNative(box);
-        const checkbox = visibleCheckbox(pixels, { left: 0, top: 0, width: pixels.width, height: pixels.height });
-        if (checkbox) {
-          const clicked = await osClickViewport(S.activeProfileDir || PROFILE_DIR,
-            box.left + checkbox.x - origin.left, box.top + checkbox.y - origin.top, innerH);
-          if (!clicked.ok) throw new Error(clicked.detail);
-          clicks++;
-          lastClick = Date.now();
-        }
+      } catch (error) {
+        // Challenge completion can reload the document during any inspection,
+        // including the final HTML/user-agent read. Observe the new document
+        // within the existing deadline instead of failing the whole request.
+        if (!/Execution context was destroyed/.test(String(error))) throw error;
+        clearSince = 0;
       }
       await new Promise(resolve => setTimeout(resolve, 500));
     }
